@@ -4,13 +4,20 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.runtime.remember
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavHostController
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.example.myaichatbox.data.ConfigRepository
+import com.example.myaichatbox.ui.ChatViewModel
+import com.example.myaichatbox.ui.navigation.Screen
+import com.example.myaichatbox.ui.screens.ChatScreen
+import com.example.myaichatbox.ui.screens.ConfigEditScreen
+import com.example.myaichatbox.ui.screens.ConfigListScreen
 import com.example.myaichatbox.ui.theme.MyAIChatBoxTheme
 
 class MainActivity : ComponentActivity() {
@@ -19,29 +26,46 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             MyAIChatBoxTheme {
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    Greeting(
-                        name = "Android",
-                        modifier = Modifier.padding(innerPadding)
-                    )
+                val repository = remember { ConfigRepository(applicationContext) }
+                val navController = rememberNavController()
+                val viewModel: ChatViewModel = viewModel(factory = ChatViewModel.Factory(repository))
+
+                NavHost(navController = navController, startDestination = Screen.Chat.route) {
+                    composable(Screen.Chat.route) {
+                        ChatScreen(
+                            viewModel = viewModel,
+                            onNavigateToConfigs = { navController.navigate(Screen.ConfigList.route) }
+                        )
+                    }
+
+                    composable(Screen.ConfigList.route) {
+                        ConfigListScreen(
+                            viewModel = viewModel,
+                            onNavigateBack = { navController.navigateUp() },
+                            onNavigateToEdit = { configId ->
+                                navController.navigate(Screen.ConfigEdit.createRoute(if (configId == "new") null else configId))
+                            }
+                        )
+                    }
+
+                    composable(
+                        route = Screen.ConfigEdit.route,
+                        arguments = listOf(
+                            navArgument("configId") {
+                                type = NavType.StringType
+                                defaultValue = "new"
+                            }
+                        )
+                    ) { backStackEntry ->
+                        val configId = backStackEntry.arguments?.getString("configId") ?: "new"
+                        ConfigEditScreen(
+                            viewModel = viewModel,
+                            configId = configId,
+                            onNavigateBack = { navController.navigateUp() }
+                        )
+                    }
                 }
             }
         }
-    }
-}
-
-@Composable
-fun Greeting(name: String, modifier: Modifier = Modifier) {
-    Text(
-        text = "Hello $name!",
-        modifier = modifier
-    )
-}
-
-@Preview(showBackground = true)
-@Composable
-fun GreetingPreview() {
-    MyAIChatBoxTheme {
-        Greeting("Android")
     }
 }

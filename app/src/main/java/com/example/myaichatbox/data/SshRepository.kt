@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -16,6 +17,7 @@ private val Context.sshDataStore: DataStore<Preferences> by preferencesDataStore
 
 class SshRepository(private val context: Context) {
     private val serversKey = stringPreferencesKey("servers")
+    private val fontSizeKey = floatPreferencesKey("terminal_font_size_sp")
     private val json = Json { ignoreUnknownKeys = true }
 
     val servers: Flow<List<SshServer>> = context.sshDataStore.data.map { preferences ->
@@ -25,6 +27,12 @@ class SshRepository(private val context: Context) {
         } catch (e: Exception) {
             emptyList()
         }
+    }
+
+    val fontSizeSp: Flow<Float> = context.sshDataStore.data.map { it[fontSizeKey] ?: 13f }
+
+    suspend fun setFontSizeSp(size: Float) {
+        context.sshDataStore.edit { it[fontSizeKey] = size.coerceIn(MIN_FONT_SP, MAX_FONT_SP) }
     }
 
     suspend fun saveServer(server: SshServer) {
@@ -55,5 +63,10 @@ class SshRepository(private val context: Context) {
         val dir = File(context.filesDir, "ssh_keys")
         if (!dir.exists()) dir.mkdirs()
         return File(dir, serverId)
+    }
+
+    companion object {
+        const val MIN_FONT_SP = 7f
+        const val MAX_FONT_SP = 28f
     }
 }

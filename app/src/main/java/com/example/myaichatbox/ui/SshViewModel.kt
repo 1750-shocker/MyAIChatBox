@@ -8,15 +8,14 @@ import com.example.myaichatbox.data.SshKeyManager
 import com.example.myaichatbox.data.SshRepository
 import com.example.myaichatbox.data.SshServer
 import com.example.myaichatbox.data.TerminalEmulator
+import com.example.myaichatbox.data.TerminalSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -32,23 +31,43 @@ class SshViewModel(private val repository: SshRepository) : ViewModel() {
     private val _connectionState = MutableStateFlow(SshConnectionState.Disconnected)
     val connectionState: StateFlow<SshConnectionState> = _connectionState.asStateFlow()
 
-    private val _terminalBuffer = MutableStateFlow("")
-    val terminalBuffer: StateFlow<String> = _terminalBuffer.asStateFlow()
+    private var terminalEmulator = TerminalEmulator()
+
+    private val _terminalSnapshot = MutableStateFlow(terminalEmulator.snapshot(showCursor = false))
+    val terminalSnapshot: StateFlow<TerminalSnapshot> = _terminalSnapshot.asStateFlow()
 
     private val _isInstalling = MutableStateFlow(false)
     val isInstalling: StateFlow<Boolean> = _isInstalling.asStateFlow()
 
+    val fontSizeSp: StateFlow<Float> = repository.fontSizeSp
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 13f)
+
+    fun increaseFontSize() = viewModelScope.launch {
+        repository.setFontSizeSp(fontSizeSp.value + 1f)
+    }
+
+    fun decreaseFontSize() = viewModelScope.launch {
+        repository.setFontSizeSp(fontSizeSp.value - 1f)
+    }
+
     private val client = SshClient()
-    private val terminalEmulator = TerminalEmulator()
     private var outputJob: Job? = null
-    private var cursorBlinkJob: Job? = null
-    private var cursorVisible: Boolean = true
+
+    fun resizeTerminal(cols: Int, rows: Int) {
+        if (cols <= 0 || rows <= 0) return
+        if (cols == terminalEmulator.cols && rows == terminalEmulator.rows) return
+        terminalEmulator = TerminalEmulator(cols, rows)
+        refreshSnapshot()
+        if (_connectionState.value == SshConnectionState.Connected) {
+            viewModelScope.launch { client.resizePty(cols, rows) }
+        }
+    }
 
     fun selectServer(id: String) {
         if (_selectedServerId.value != id) {
             _selectedServerId.value = id
             terminalEmulator.reset()
-            refreshTerminalBuffer()
+            refreshSnapshot()
         }
     }
 
@@ -93,19 +112,20 @@ class SshViewModel(private val repository: SshRepository) : ViewModel() {
         try {
             val keyFile = if (server.hasKey) repository.privateKeyFile(server.id) else null
             client.connect(server, keyFile)
-            client.openShell(viewModelScope) {
+            client.openShell(
+                viewModelScope,
+                cols = terminalEmulator.cols,
+                rows = terminalEmulator.rows
+            ) {
                 viewModelScope.launch {
                     if (_connectionState.value == SshConnectionState.Connected) {
                         _connectionState.value = SshConnectionState.Disconnected
                         appendSystem("连接已断开")
-                        stopCursorBlink()
-                        refreshTerminalBuffer()
                     }
                 }
             }
             _connectionState.value = SshConnectionState.Connected
-            startCursorBlink()
-            refreshTerminalBuffer()
+            refreshSnapshot()
             appendSystem("已连接，启动交互式 shell")
 
             outputJob?.cancel()
@@ -125,8 +145,7 @@ class SshViewModel(private val repository: SshRepository) : ViewModel() {
         outputJob = null
         client.disconnect()
         _connectionState.value = SshConnectionState.Disconnected
-        stopCursorBlink()
-        refreshTerminalBuffer()
+        refreshSnapshot()
         appendSystem("已断开")
     }
 
@@ -188,55 +207,30 @@ class SshViewModel(private val repository: SshRepository) : ViewModel() {
 
     fun clearTerminal() {
         terminalEmulator.reset()
-        refreshTerminalBuffer()
+        refreshSnapshot()
     }
 
     private fun appendShellOutput(text: String) {
         terminalEmulator.feed(text)
-        refreshTerminalBuffer()
+        refreshSnapshot()
     }
 
     private fun appendSystem(msg: String) {
-        val current = _terminalBuffer.value
-        val needsNewline = current.isNotEmpty() && !current.endsWith("\n")
-        appendShellOutput("${if (needsNewline) "\n" else ""}*** $msg ***\n")
+        appendShellOutput("\r\n*** $msg ***\r\n")
+    }
+
+    private fun refreshSnapshot() {
+        _terminalSnapshot.value = terminalEmulator.snapshot(
+            showCursor = _connectionState.value == SshConnectionState.Connected
+        )
     }
 
     override fun onCleared() {
         super.onCleared()
-        stopCursorBlink()
         client.disconnect()
     }
 
-    private fun refreshTerminalBuffer() {
-        _terminalBuffer.value = terminalEmulator.render(
-            maxChars = MAX_BUFFER,
-            showCursor = _connectionState.value == SshConnectionState.Connected && cursorVisible
-        )
-    }
-
-    private fun startCursorBlink() {
-        stopCursorBlink()
-        cursorVisible = true
-        cursorBlinkJob = viewModelScope.launch {
-            while (isActive && _connectionState.value == SshConnectionState.Connected) {
-                delay(CURSOR_BLINK_MS)
-                cursorVisible = !cursorVisible
-                refreshTerminalBuffer()
-            }
-        }
-    }
-
-    private fun stopCursorBlink() {
-        cursorBlinkJob?.cancel()
-        cursorBlinkJob = null
-        cursorVisible = true
-    }
-
     companion object {
-        private const val MAX_BUFFER = 80_000
-        private const val CURSOR_BLINK_MS = 500L
-
         fun Factory(repository: SshRepository) = object : ViewModelProvider.Factory {
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 @Suppress("UNCHECKED_CAST")

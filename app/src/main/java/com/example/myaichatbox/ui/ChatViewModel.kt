@@ -5,11 +5,14 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.myaichatbox.data.ApiConfig
 import com.example.myaichatbox.data.ChatMessage
+import com.example.myaichatbox.data.ChatStreamingState
 import com.example.myaichatbox.data.ConfigRepository
 import com.example.myaichatbox.data.Conversation
 import com.example.myaichatbox.data.Providers
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -38,8 +41,7 @@ import java.util.concurrent.TimeUnit
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
-    private val _isLoading = MutableStateFlow(false)
-    val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
+    val isLoading: StateFlow<Boolean> = ChatStreamingState.isActive
 
     private val _isFetchingModels = MutableStateFlow(false)
     val isFetchingModels: StateFlow<Boolean> = _isFetchingModels.asStateFlow()
@@ -88,6 +90,14 @@ class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
         }
 
         viewModelScope.launch {
+            ChatStreamingState.conversation.collect { streaming ->
+                if (streaming != null && streaming.id == _activeConversation.value?.id) {
+                    _activeConversation.value = streaming
+                }
+            }
+        }
+
+        viewModelScope.launch {
             repository.activeConfigId.collect { activeId ->
                 _activeConfigId.value = activeId
             }
@@ -123,10 +133,15 @@ class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
         val target = activeConvId?.let { id -> all.find { it.id == id } }
             ?: all.firstOrNull()
 
-        if (target != null) {
-            _activeConversation.value = target
-            if (activeConvId != target.id) {
-                repository.setActiveConversationId(configId, target.id)
+        val streaming = ChatStreamingState.conversation.value
+        val merged = if (streaming != null && target != null && streaming.id == target.id) {
+            streaming
+        } else target
+
+        if (merged != null) {
+            _activeConversation.value = merged
+            if (activeConvId != merged.id) {
+                repository.setActiveConversationId(configId, merged.id)
             }
         } else {
             val fresh = Conversation(configId = configId)
@@ -160,42 +175,60 @@ class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
         }
 
         currentStreamJob?.cancel()
-        currentStreamJob = viewModelScope.launch {
+        currentStreamJob = ChatStreamingState.scope.launch {
             val userMessage = ChatMessage(role = "user", content = content)
+            val assistantMessage = ChatMessage(role = "assistant", content = "")
             val isFirstMessage = conversation.messages.isEmpty()
             var updatedConv = conversation.copy(
-                messages = conversation.messages + userMessage,
+                messages = conversation.messages + userMessage + assistantMessage,
                 title = if (isFirstMessage) Conversation.deriveTitle(content) else conversation.title
             )
             _activeConversation.value = updatedConv
+            ChatStreamingState.start(updatedConv)
             repository.saveConversation(updatedConv)
 
-            _isLoading.value = true
             _error.value = null
 
             val accumulator = StringBuilder()
+            val historyForApi = updatedConv.messages.dropLast(1)
+            var lastSaveTime = System.currentTimeMillis()
+
+            val onUpdate: () -> Unit = {
+                val msgs = updatedConv.messages.toMutableList()
+                msgs[msgs.lastIndex] = msgs.last().copy(content = accumulator.toString())
+                updatedConv = updatedConv.copy(messages = msgs)
+                _activeConversation.value = updatedConv
+                ChatStreamingState.update(updatedConv)
+
+                val now = System.currentTimeMillis()
+                if (now - lastSaveTime > 500) {
+                    lastSaveTime = now
+                    val snapshot = updatedConv
+                    ChatStreamingState.scope.launch {
+                        repository.saveConversation(snapshot)
+                    }
+                }
+            }
 
             try {
                 if (config.provider == Providers.ANTHROPIC) {
-                    streamAnthropic(config, updatedConv.messages, accumulator)
+                    streamAnthropic(config, historyForApi, accumulator, onUpdate)
                 } else {
-                    streamOpenAI(config, updatedConv.messages, accumulator)
+                    streamOpenAI(config, historyForApi, accumulator, onUpdate)
                 }
-                if (accumulator.isNotEmpty()) {
-                    updatedConv = updatedConv.copy(
-                        messages = updatedConv.messages + ChatMessage(
-                            role = "assistant",
-                            content = accumulator.toString()
-                        )
-                    )
+                if (accumulator.isEmpty()) {
+                    val msgs = updatedConv.messages.toMutableList()
+                    msgs.removeAt(msgs.lastIndex)
+                    updatedConv = updatedConv.copy(messages = msgs)
                     _activeConversation.value = updatedConv
-                    repository.saveConversation(updatedConv)
                 }
+                repository.saveConversation(updatedConv)
             } catch (e: Exception) {
                 _error.value = "Error: ${e.message}"
+                repository.saveConversation(updatedConv)
             } finally {
-                _isLoading.value = false
                 currentCall = null
+                ChatStreamingState.finish()
             }
         }
     }
@@ -203,7 +236,8 @@ class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
     private suspend fun streamOpenAI(
         config: ApiConfig,
         history: List<ChatMessage>,
-        accumulator: StringBuilder
+        accumulator: StringBuilder,
+        onUpdate: () -> Unit
     ) {
         withContext(Dispatchers.IO) {
             val messagesJson = history.joinToString(",") { msg ->
@@ -220,7 +254,7 @@ class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
                 .addHeader("Accept", "text/event-stream")
                 .build()
 
-            executeStream(request, accumulator) { dataJson ->
+            executeStream(request, accumulator, { dataJson ->
                 try {
                     val chunk = json.parseToJsonElement(dataJson).jsonObject
                     chunk["choices"]?.jsonArray?.getOrNull(0)
@@ -231,14 +265,15 @@ class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
                 } catch (e: Exception) {
                     null
                 }
-            }
+            }, onUpdate)
         }
     }
 
     private suspend fun streamAnthropic(
         config: ApiConfig,
         history: List<ChatMessage>,
-        accumulator: StringBuilder
+        accumulator: StringBuilder,
+        onUpdate: () -> Unit
     ) {
         withContext(Dispatchers.IO) {
             val messagesJson = history.joinToString(",") { msg ->
@@ -256,7 +291,7 @@ class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
                 .addHeader("accept", "text/event-stream")
                 .build()
 
-            executeStream(request, accumulator) { dataJson ->
+            executeStream(request, accumulator, { dataJson ->
                 try {
                     val chunk = json.parseToJsonElement(dataJson).jsonObject
                     val type = chunk["type"]?.jsonPrimitive?.content
@@ -271,14 +306,15 @@ class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
                 } catch (e: Exception) {
                     null
                 }
-            }
+            }, onUpdate)
         }
     }
 
     private suspend fun executeStream(
         request: Request,
         accumulator: StringBuilder,
-        extractPiece: (String) -> String?
+        extractPiece: (String) -> String?,
+        onUpdate: () -> Unit
     ) {
         val call = httpClient.newCall(request)
         currentCall = call
@@ -304,6 +340,7 @@ class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
                 val piece = extractPiece(data)
                 if (!piece.isNullOrEmpty()) {
                     accumulator.append(piece)
+                    onUpdate()
                 }
             }
         }
@@ -334,7 +371,7 @@ class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
     fun cancelGeneration() {
         currentCall?.cancel()
         currentStreamJob?.cancel()
-        _isLoading.value = false
+        ChatStreamingState.finish()
     }
 
     fun newConversation() = viewModelScope.launch {

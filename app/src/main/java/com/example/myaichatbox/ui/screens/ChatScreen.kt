@@ -107,18 +107,16 @@ fun ChatScreen(
     val lastMessageId = messages.lastOrNull()?.id
     val lastMessageContentLength = messages.lastOrNull()?.content?.length ?: 0
     LaunchedEffect(lastMessageId, lastMessageContentLength, isLoading) {
-        val targetIndex = if (isLoading) messages.size else messages.lastIndex
+        val targetIndex = messages.lastIndex
         if (targetIndex >= 0) {
-            listState.animateScrollToItem(targetIndex, scrollOffset = Int.MAX_VALUE)
+            listState.scrollToItem(targetIndex, scrollOffset = Int.MAX_VALUE)
         }
     }
 
     LaunchedEffect(imeBottomPx) {
-        if (imeBottomPx > 0) {
-            val targetIndex = if (isLoading) messages.size else messages.lastIndex
-            if (targetIndex >= 0) {
-                listState.animateScrollToItem(targetIndex, scrollOffset = Int.MAX_VALUE)
-            }
+        val targetIndex = messages.lastIndex
+        if (targetIndex >= 0) {
+            listState.scrollToItem(targetIndex, scrollOffset = Int.MAX_VALUE)
         }
     }
 
@@ -281,11 +279,6 @@ fun ChatScreen(
                 ) {
                     items(messages, key = { it.id }) { message ->
                         MessageBubble(message)
-                    }
-                    if (isLoading) {
-                        item(key = "replying_placeholder") {
-                            ReplyingBubble()
-                        }
                     }
                 }
             }

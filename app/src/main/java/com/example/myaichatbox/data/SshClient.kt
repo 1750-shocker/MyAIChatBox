@@ -58,12 +58,17 @@ class SshClient {
         }
     }
 
-    suspend fun openShell(scope: CoroutineScope, onDisconnect: () -> Unit = {}) {
+    suspend fun openShell(
+        scope: CoroutineScope,
+        cols: Int = 80,
+        rows: Int = 24,
+        onDisconnect: () -> Unit = {}
+    ) {
         val s = session ?: throw IllegalStateException("Not connected")
         withContext(Dispatchers.IO) {
             val ch = s.openChannel("shell") as ChannelShell
             ch.setPtyType("xterm-256color")
-            ch.setPtySize(120, 40, 0, 0)
+            ch.setPtySize(cols, rows, 0, 0)
             stdin = ch.outputStream
             stdout = ch.inputStream
             ch.connect(10000)
@@ -132,6 +137,15 @@ class SshClient {
                     if (!endsWith("\n") && isNotEmpty()) append('\n')
                     append("[exit ").append(exit).append("]")
                 }
+            }
+        }
+    }
+
+    suspend fun resizePty(cols: Int, rows: Int) {
+        withContext(Dispatchers.IO) {
+            try {
+                shell?.setPtySize(cols, rows, 0, 0)
+            } catch (_: Exception) {
             }
         }
     }

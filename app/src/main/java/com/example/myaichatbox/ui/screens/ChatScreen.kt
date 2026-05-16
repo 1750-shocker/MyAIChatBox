@@ -1,18 +1,20 @@
 package com.example.myaichatbox.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -31,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
@@ -48,29 +51,39 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TopAppBar
 import androidx.compose.ui.window.Dialog
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.Color
 import com.example.myaichatbox.data.ChatMessage
 import com.example.myaichatbox.ui.ChatViewModel
-import dev.jeziellago.compose.markdowntext.MarkdownText
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -88,15 +101,46 @@ fun ChatScreen(
     var inputText by remember { mutableStateOf("") }
     var showModelDropdown by remember { mutableStateOf(false) }
     var showConfigMenu by remember { mutableStateOf(false) }
+    var pendingSendScroll by remember { mutableStateOf(false) }
+    var pendingQuestionMessageId by remember { mutableStateOf<String?>(null) }
+    var offerScrollToLatestReply by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
-    val density = LocalDensity.current
-    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val coroutineScope = rememberCoroutineScope()
+    val latestMessageVisible by remember(messages.size, listState) {
+        derivedStateOf {
+            val targetIndex = messages.lastIndex
+            targetIndex < 0 || listState.layoutInfo.visibleItemsInfo.any { it.index == targetIndex }
+        }
+    }
+
+    suspend fun scrollQuestionToBottom(questionIndex: Int) {
+        if (questionIndex !in messages.indices) return
+        listState.scrollToItem(questionIndex)
+
+        val layoutInfo = listState.layoutInfo
+        val itemInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.index == questionIndex } ?: return
+        val viewportHeight = layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset
+        val desiredTop = viewportHeight - itemInfo.size
+        val delta = itemInfo.offset - desiredTop
+        if (delta != 0) {
+            listState.scrollBy(delta.toFloat())
+        }
+    }
+
+    suspend fun scrollLatestReplyToTop() {
+        val latestIndex = messages.lastIndex
+        if (latestIndex >= 0) {
+            listState.scrollToItem(latestIndex)
+        }
+    }
 
     fun sendCurrentInput() {
         if (inputText.isNotEmpty() && activeConfig != null) {
+            pendingSendScroll = true
+            offerScrollToLatestReply = false
             viewModel.sendMessage(inputText)
             inputText = ""
             focusManager.clearFocus(force = true)
@@ -104,19 +148,52 @@ fun ChatScreen(
         }
     }
 
-    val lastMessageId = messages.lastOrNull()?.id
-    val lastMessageContentLength = messages.lastOrNull()?.content?.length ?: 0
-    LaunchedEffect(lastMessageId, lastMessageContentLength, isLoading) {
-        val targetIndex = messages.lastIndex
-        if (targetIndex >= 0) {
-            listState.scrollToItem(targetIndex, scrollOffset = Int.MAX_VALUE)
+    LaunchedEffect(messages.size) {
+        if (pendingSendScroll && isLoading && messages.size >= 2) {
+            val assistant = messages.last()
+            val user = messages[messages.lastIndex - 1]
+            if (assistant.role == "assistant" && assistant.content.isEmpty() && user.role == "user") {
+                scrollQuestionToBottom(messages.lastIndex - 1)
+                pendingSendScroll = false
+            }
         }
     }
 
-    LaunchedEffect(imeBottomPx) {
-        val targetIndex = messages.lastIndex
-        if (targetIndex >= 0) {
-            listState.scrollToItem(targetIndex, scrollOffset = Int.MAX_VALUE)
+    LaunchedEffect(messages, isLoading) {
+        if (isLoading && pendingQuestionMessageId == null && messages.size >= 2) {
+            val assistant = messages.last()
+            val user = messages[messages.lastIndex - 1]
+            if (assistant.role == "assistant" && assistant.content.isEmpty() && user.role == "user") {
+                pendingQuestionMessageId = user.id
+            }
+        }
+
+        if (!isLoading && pendingQuestionMessageId != null) {
+            val targetId = pendingQuestionMessageId ?: return@LaunchedEffect
+            val questionIndex = messages.indexOfFirst { it.id == targetId }
+            val answerIndex = questionIndex + 1
+            if (
+                questionIndex >= 0 &&
+                    answerIndex in messages.indices &&
+                    messages[answerIndex].role == "assistant"
+            ) {
+                val questionVisible = listState.layoutInfo.visibleItemsInfo.any { it.index == questionIndex }
+                if (questionVisible) {
+                    listState.scrollToItem(answerIndex)
+                    offerScrollToLatestReply = false
+                } else {
+                    offerScrollToLatestReply = true
+                }
+            } else {
+                offerScrollToLatestReply = false
+            }
+            pendingQuestionMessageId = null
+        }
+    }
+
+    LaunchedEffect(latestMessageVisible, offerScrollToLatestReply) {
+        if (offerScrollToLatestReply && latestMessageVisible) {
+            offerScrollToLatestReply = false
         }
     }
 
@@ -269,16 +346,50 @@ fun ChatScreen(
                     }
                 }
             } else {
-                LazyColumn(
-                    state = listState,
+                Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(messages, key = { it.id }) { message ->
-                        MessageBubble(message)
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val latestMessageId = messages.lastOrNull()?.id
+                        items(
+                            items = messages,
+                            key = { it.id },
+                            contentType = { it.id }
+                        ) { message ->
+                            val showReplying =
+                                isLoading &&
+                                    message.role == "assistant" &&
+                                    message.content.isEmpty() &&
+                                    message.id == latestMessageId
+
+                            if (showReplying) {
+                                ReplyingBubble()
+                            } else {
+                                MessageBubble(message)
+                            }
+                        }
+                    }
+
+                    if (offerScrollToLatestReply && !latestMessageVisible && messages.isNotEmpty()) {
+                        SmallFloatingActionButton(
+                            onClick = {
+                                offerScrollToLatestReply = false
+                                coroutineScope.launch { scrollLatestReplyToTop() }
+                            },
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 20.dp, bottom = 16.dp)
+                        ) {
+                            Icon(Icons.Default.ArrowDownward, contentDescription = "Jump to latest reply")
+                        }
                     }
                 }
             }
@@ -354,19 +465,308 @@ fun MessageBubble(message: ChatMessage) {
                 }
             } else {
                 CompositionLocalProvider(LocalTextSelectionColors provides customTextSelectionColors) {
-                    MarkdownText(
-                        markdown = message.content.ifEmpty { "…" },
-                        style = MaterialTheme.typography.bodyMedium.copy(color = textColor),
-                        modifier = Modifier.fillMaxWidth(),
-                        isTextSelectable = true,
-                        syntaxHighlightColor = codeBg,
-                        syntaxHighlightTextColor = codeText,
-                        linkColor = MaterialTheme.colorScheme.primary
-                    )
+                    SelectionContainer {
+                        MarkdownMessage(
+                            markdown = message.content.ifEmpty { "…" },
+                            textColor = textColor,
+                            codeBg = codeBg,
+                            codeText = codeText
+                        )
+                    }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun MarkdownMessage(
+    markdown: String,
+    textColor: Color,
+    codeBg: Color,
+    codeText: Color
+) {
+    val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        for (block in blocks) {
+            when (block) {
+                is MarkdownBlock.Heading -> {
+                    val textStyle = when (block.level) {
+                        1 -> MaterialTheme.typography.titleLarge
+                        2 -> MaterialTheme.typography.titleMedium
+                        else -> MaterialTheme.typography.titleSmall
+                    }
+                    Text(
+                        text = buildInlineAnnotatedString(block.text, codeBg, codeText),
+                        style = textStyle.copy(color = textColor),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                is MarkdownBlock.Paragraph -> {
+                    Text(
+                        text = buildInlineAnnotatedString(block.text, codeBg, codeText),
+                        style = MaterialTheme.typography.bodyMedium.copy(color = textColor),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                is MarkdownBlock.BulletList -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                        for (item in block.items) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Text(
+                                    text = "•",
+                                    style = MaterialTheme.typography.bodyMedium.copy(color = textColor)
+                                )
+                                Text(
+                                    text = buildInlineAnnotatedString(item, codeBg, codeText),
+                                    style = MaterialTheme.typography.bodyMedium.copy(color = textColor),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is MarkdownBlock.CodeFence -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(codeBg, shape = MaterialTheme.shapes.small)
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = block.code,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = codeText,
+                                fontFamily = FontFamily.Monospace
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                is MarkdownBlock.Table -> {
+                    val hScroll = rememberScrollState()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(hScroll)
+                    ) {
+                        MarkdownTableRow(
+                            cells = block.headers,
+                            isHeader = true,
+                            textColor = textColor,
+                            codeBg = codeBg,
+                            codeText = codeText
+                        )
+                        for (row in block.rows) {
+                            MarkdownTableRow(
+                                cells = row,
+                                isHeader = false,
+                                textColor = textColor,
+                                codeBg = codeBg,
+                                codeText = codeText
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownTableRow(
+    cells: List<String>,
+    isHeader: Boolean,
+    textColor: Color,
+    codeBg: Color,
+    codeText: Color
+) {
+    Row(modifier = Modifier.fillMaxWidth()) {
+        for (cell in cells) {
+            Box(
+                modifier = Modifier
+                    .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                    .background(if (isHeader) codeBg.copy(alpha = 0.6f) else Color.Transparent)
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .width(160.dp)
+            ) {
+                Text(
+                    text = buildInlineAnnotatedString(cell, codeBg, codeText),
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = textColor,
+                        fontWeight = if (isHeader) FontWeight.SemiBold else FontWeight.Normal
+                    )
+                )
+            }
+        }
+    }
+}
+
+private sealed class MarkdownBlock {
+    data class Heading(val level: Int, val text: String) : MarkdownBlock()
+    data class Paragraph(val text: String) : MarkdownBlock()
+    data class BulletList(val items: List<String>) : MarkdownBlock()
+    data class CodeFence(val code: String) : MarkdownBlock()
+    data class Table(val headers: List<String>, val rows: List<List<String>>) : MarkdownBlock()
+}
+
+private fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
+    val blocks = mutableListOf<MarkdownBlock>()
+    val lines = markdown.replace("\r\n", "\n").split('\n')
+    var i = 0
+
+    while (i < lines.size) {
+        val line = lines[i]
+
+        if (line.isBlank()) {
+            i++
+            continue
+        }
+
+        if (line.startsWith("```")) {
+            i++
+            val codeLines = mutableListOf<String>()
+            while (i < lines.size && !lines[i].startsWith("```")) {
+                codeLines += lines[i]
+                i++
+            }
+            if (i < lines.size && lines[i].startsWith("```")) i++
+            blocks += MarkdownBlock.CodeFence(codeLines.joinToString("\n"))
+            continue
+        }
+
+        val headingMatch = Regex("^(#{1,6})\\s+(.+)$").find(line)
+        if (headingMatch != null) {
+            val level = headingMatch.groupValues[1].length
+            val text = headingMatch.groupValues[2]
+            blocks += MarkdownBlock.Heading(level = level, text = text)
+            i++
+            continue
+        }
+
+        if (line.matches(Regex("^\\s*[-*]\\s+.+$"))) {
+            val items = mutableListOf<String>()
+            while (i < lines.size && lines[i].matches(Regex("^\\s*[-*]\\s+.+$"))) {
+                items += lines[i].replaceFirst(Regex("^\\s*[-*]\\s+"), "")
+                i++
+            }
+            blocks += MarkdownBlock.BulletList(items)
+            continue
+        }
+
+        if (
+            i + 1 < lines.size &&
+            line.contains('|') &&
+            isMarkdownTableSeparatorLine(lines[i + 1])
+        ) {
+            val headers = parseMarkdownTableRow(line)
+            i += 2
+            val rows = mutableListOf<List<String>>()
+            while (i < lines.size && lines[i].contains('|') && lines[i].isNotBlank()) {
+                val row = parseMarkdownTableRow(lines[i])
+                if (row.isNotEmpty()) {
+                    rows += row
+                }
+                i++
+            }
+            if (headers.isNotEmpty()) {
+                blocks += MarkdownBlock.Table(headers = headers, rows = rows)
+                continue
+            }
+        }
+
+        val paragraphLines = mutableListOf<String>()
+        while (
+            i < lines.size &&
+            lines[i].isNotBlank() &&
+            !lines[i].startsWith("```") &&
+            !lines[i].matches(Regex("^(#{1,6})\\s+.+$")) &&
+            !lines[i].matches(Regex("^\\s*[-*]\\s+.+$"))
+        ) {
+            paragraphLines += lines[i]
+            i++
+        }
+        blocks += MarkdownBlock.Paragraph(paragraphLines.joinToString("\n"))
+    }
+
+    return if (blocks.isEmpty()) listOf(MarkdownBlock.Paragraph("")) else blocks
+}
+
+private fun isMarkdownTableSeparatorLine(line: String): Boolean {
+    val trimmed = line.trim()
+    if (!trimmed.contains('|')) return false
+    val cells = trimmed.removePrefix("|").removeSuffix("|").split('|')
+    if (cells.isEmpty()) return false
+    return cells.all { cell ->
+        val part = cell.trim()
+        part.isNotEmpty() && part.all { it == '-' || it == ':' }
+    }
+}
+
+private fun parseMarkdownTableRow(line: String): List<String> {
+    val trimmed = line.trim().removePrefix("|").removeSuffix("|")
+    if (trimmed.isEmpty()) return emptyList()
+    return trimmed.split('|').map { it.trim() }
+}
+
+private fun buildInlineAnnotatedString(text: String, codeBg: Color, codeText: Color): AnnotatedString {
+    val builder = AnnotatedString.Builder()
+    var index = 0
+
+    while (index < text.length) {
+        if (text.startsWith("**", index)) {
+            val end = text.indexOf("**", index + 2)
+            if (end > index + 1) {
+                builder.pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
+                builder.append(text.substring(index + 2, end))
+                builder.pop()
+                index = end + 2
+                continue
+            }
+        }
+
+        if (text.startsWith("*", index)) {
+            val end = text.indexOf("*", index + 1)
+            if (end > index) {
+                builder.pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
+                builder.append(text.substring(index + 1, end))
+                builder.pop()
+                index = end + 1
+                continue
+            }
+        }
+
+        if (text.startsWith("`", index)) {
+            val end = text.indexOf("`", index + 1)
+            if (end > index) {
+                builder.pushStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        background = codeBg,
+                        color = codeText
+                    )
+                )
+                builder.append(text.substring(index + 1, end))
+                builder.pop()
+                index = end + 1
+                continue
+            }
+        }
+
+        builder.append(text[index])
+        index++
+    }
+
+    return builder.toAnnotatedString()
 }
 
 @Composable

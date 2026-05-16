@@ -35,8 +35,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -191,31 +189,24 @@ class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
 
             val accumulator = StringBuilder()
             val historyForApi = updatedConv.messages.dropLast(1)
-            var lastSaveTime = System.currentTimeMillis()
-
-            val onUpdate: () -> Unit = {
-                val msgs = updatedConv.messages.toMutableList()
-                msgs[msgs.lastIndex] = msgs.last().copy(content = accumulator.toString())
-                updatedConv = updatedConv.copy(messages = msgs)
-                _activeConversation.value = updatedConv
-                ChatStreamingState.update(updatedConv)
-
-                val now = System.currentTimeMillis()
-                if (now - lastSaveTime > 500) {
-                    lastSaveTime = now
-                    val snapshot = updatedConv
-                    ChatStreamingState.scope.launch {
-                        repository.saveConversation(snapshot)
-                    }
-                }
-            }
 
             try {
+                val fullAnswer =
                 if (config.provider == Providers.ANTHROPIC) {
-                    streamAnthropic(config, historyForApi, accumulator, onUpdate)
+                    requestAnthropic(config, historyForApi)
                 } else {
-                    streamOpenAI(config, historyForApi, accumulator, onUpdate)
+                    requestOpenAI(config, historyForApi)
                 }
+
+                if (fullAnswer.isNotEmpty()) {
+                    accumulator.append(fullAnswer)
+                    val msgs = updatedConv.messages.toMutableList()
+                    msgs[msgs.lastIndex] = msgs.last().copy(content = accumulator.toString())
+                    updatedConv = updatedConv.copy(messages = msgs)
+                    _activeConversation.value = updatedConv
+                    ChatStreamingState.update(updatedConv)
+                }
+
                 if (accumulator.isEmpty()) {
                     val msgs = updatedConv.messages.toMutableList()
                     msgs.removeAt(msgs.lastIndex)
@@ -233,54 +224,38 @@ class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
         }
     }
 
-    private suspend fun streamOpenAI(
+    private suspend fun requestOpenAI(
         config: ApiConfig,
-        history: List<ChatMessage>,
-        accumulator: StringBuilder,
-        onUpdate: () -> Unit
-    ) {
+        history: List<ChatMessage>
+    ): String =
         withContext(Dispatchers.IO) {
             val messagesJson = history.joinToString(",") { msg ->
                 """{"role":"${msg.role}","content":${jsonString(msg.content)}}"""
             }
             val requestBodyStr =
-                """{"model":"${config.selectedModel}","messages":[$messagesJson],"stream":true}"""
+                """{"model":"${config.selectedModel}","messages":[$messagesJson],"stream":false}"""
 
             val request = Request.Builder()
                 .url("${config.baseUrl.trimEnd('/')}/chat/completions")
                 .post(requestBodyStr.toRequestBody("application/json".toMediaType()))
                 .addHeader("Authorization", "Bearer ${config.apiKey}")
                 .addHeader("Content-Type", "application/json")
-                .addHeader("Accept", "text/event-stream")
                 .build()
 
-            executeStream(request, accumulator, { dataJson ->
-                try {
-                    val chunk = json.parseToJsonElement(dataJson).jsonObject
-                    chunk["choices"]?.jsonArray?.getOrNull(0)
-                        ?.jsonObject?.get("delta")?.jsonObject
-                        ?.get("content")?.jsonPrimitive
-                        ?.takeIf { it.isString }
-                        ?.content
-                } catch (e: Exception) {
-                    null
-                }
-            }, onUpdate)
+            val payload = executeJsonRequest(request)
+            extractOpenAIText(payload)
         }
-    }
 
-    private suspend fun streamAnthropic(
+    private suspend fun requestAnthropic(
         config: ApiConfig,
-        history: List<ChatMessage>,
-        accumulator: StringBuilder,
-        onUpdate: () -> Unit
-    ) {
+        history: List<ChatMessage>
+    ): String =
         withContext(Dispatchers.IO) {
             val messagesJson = history.joinToString(",") { msg ->
                 """{"role":"${msg.role}","content":${jsonString(msg.content)}}"""
             }
             val requestBodyStr =
-                """{"model":"${config.selectedModel}","max_tokens":${config.maxTokens},"messages":[$messagesJson],"stream":true}"""
+                """{"model":"${config.selectedModel}","max_tokens":${config.maxTokens},"messages":[$messagesJson],"stream":false}"""
 
             val request = Request.Builder()
                 .url("${config.baseUrl.trimEnd('/')}/messages")
@@ -288,62 +263,46 @@ class ChatViewModel(private val repository: ConfigRepository) : ViewModel() {
                 .addHeader("x-api-key", config.apiKey)
                 .addHeader("anthropic-version", "2023-06-01")
                 .addHeader("content-type", "application/json")
-                .addHeader("accept", "text/event-stream")
                 .build()
 
-            executeStream(request, accumulator, { dataJson ->
-                try {
-                    val chunk = json.parseToJsonElement(dataJson).jsonObject
-                    val type = chunk["type"]?.jsonPrimitive?.content
-                    if (type == "content_block_delta") {
-                        val delta = chunk["delta"]?.jsonObject
-                        if (delta?.get("type")?.jsonPrimitive?.content == "text_delta") {
-                            delta["text"]?.jsonPrimitive
-                                ?.takeIf { it.isString }
-                                ?.content
-                        } else null
-                    } else null
-                } catch (e: Exception) {
-                    null
-                }
-            }, onUpdate)
+            val payload = executeJsonRequest(request)
+            extractAnthropicText(payload)
         }
-    }
 
-    private suspend fun executeStream(
-        request: Request,
-        accumulator: StringBuilder,
-        extractPiece: (String) -> String?,
-        onUpdate: () -> Unit
-    ) {
+    private fun executeJsonRequest(request: Request): JsonObject {
         val call = httpClient.newCall(request)
         currentCall = call
 
-        val response = call.execute()
-        if (!response.isSuccessful) {
-            val errBody = response.body?.string() ?: ""
-            throw RuntimeException("API ${response.code}: $errBody")
-        }
-
-        val source = response.body?.byteStream() ?: throw RuntimeException("Empty response")
-        val reader = BufferedReader(InputStreamReader(source))
-
-        reader.use { r ->
-            var line: String?
-            while (r.readLine().also { line = it } != null) {
-                val l = line!!.trim()
-                if (l.isEmpty()) continue
-                if (!l.startsWith("data:")) continue
-                val data = l.removePrefix("data:").trim()
-                if (data == "[DONE]") break
-
-                val piece = extractPiece(data)
-                if (!piece.isNullOrEmpty()) {
-                    accumulator.append(piece)
-                    onUpdate()
-                }
+        call.execute().use { response ->
+            if (!response.isSuccessful) {
+                val errBody = response.body?.string() ?: ""
+                throw RuntimeException("API ${response.code}: $errBody")
             }
+
+            val body = response.body?.string() ?: throw RuntimeException("Empty response")
+            return json.parseToJsonElement(body).jsonObject
         }
+    }
+
+    private fun extractOpenAIText(payload: JsonObject): String {
+        val choice = payload["choices"]?.jsonArray?.getOrNull(0)?.jsonObject ?: return ""
+        val message = choice["message"]?.jsonObject ?: return ""
+        val content = message["content"]?.jsonPrimitive ?: return ""
+        return if (content.isString) content.content else ""
+    }
+
+    private fun extractAnthropicText(payload: JsonObject): String {
+        val content = payload["content"]?.jsonArray ?: return ""
+        return content.firstNotNullOfOrNull { block ->
+            val obj = block as? JsonObject ?: return@firstNotNullOfOrNull null
+            val type = obj["type"]?.jsonPrimitive
+            if (type != null && type.isString && type.content == "text") {
+                val text = obj["text"]?.jsonPrimitive
+                if (text != null && text.isString) text.content else null
+            } else {
+                null
+            }
+        } ?: ""
     }
 
     private fun jsonString(s: String): String {

@@ -11,11 +11,4 @@ sealed class Screen(val route: String) {
         }
     }
     object ConversationList : Screen("conversation_list")
-    object SshServerList : Screen("ssh_servers")
-    object SshServerEdit : Screen("ssh_server_edit/{serverId}") {
-        fun createRoute(serverId: String? = null) = "ssh_server_edit/${serverId ?: "new"}"
-    }
-    object SshTerminal : Screen("ssh_terminal/{serverId}") {
-        fun createRoute(serverId: String) = "ssh_terminal/$serverId"
-    }
 }

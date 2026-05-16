@@ -36,7 +36,6 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Search
@@ -90,8 +89,7 @@ import kotlinx.coroutines.launch
 fun ChatScreen(
     viewModel: ChatViewModel,
     onNavigateToConfigs: () -> Unit,
-    onNavigateToConversations: () -> Unit,
-    onNavigateToSsh: () -> Unit
+    onNavigateToConversations: () -> Unit
 ) {
     val messages by viewModel.messages.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
@@ -276,14 +274,6 @@ fun ChatScreen(
                             onClick = {
                                 showConfigMenu = false
                                 onNavigateToConversations()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("SSH 服务器") },
-                            leadingIcon = { Icon(Icons.Default.Computer, null) },
-                            onClick = {
-                                showConfigMenu = false
-                                onNavigateToSsh()
                             }
                         )
                     }
